@@ -12,5 +12,5 @@ set(NO_TESTS ON CACHE BOOL "" FORCE)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/libdatachannel)
 
-add_executable(sender src/sender.cpp)
+add_executable(sender src/sender.cpp src/annex_b.cpp)
 target_link_libraries(sender PRIVATE datachannel-static Threads::Threads)

@@ -11,6 +11,8 @@
 // in a jitter/rendering buffer before display, which adds latency for no
 // benefit here since we run our own pacing.
 
+#include "annex_b.h"
+
 #include <rtc/rtc.hpp>
 
 #include <sys/types.h>
@@ -97,44 +99,6 @@ std::optional<string> jsonGet(const string &msg, const string &key) {
 		}
 	}
 	return std::nullopt;
-}
-
-// ---- H.264 annex-B parsing --------------------------------------------------
-
-struct Nal {
-	size_t begin; // offset of NAL header byte in the stream buffer
-	size_t end;   // offset one past the last payload byte
-};
-
-// Finds complete NALs in `buf` and appends them to `nals`. A NAL starts after
-// a 00 00 01 or 00 00 00 01 start code and runs until the next start code.
-// Returns how many leading bytes of `buf` the caller may erase once it is done
-// reading the NALs: everything up to the start code of a still-unterminated
-// trailing NAL is retained so NALs split across reads are not lost. `buf` is
-// left unmodified so `nals` offsets stay valid.
-size_t extractNals(const vector<uint8_t> &buf, vector<Nal> &nals) {
-	size_t i = 0;
-	std::optional<size_t> nalStart;
-	while (i + 2 < buf.size()) {
-		if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
-			size_t prefix = (i > 0 && buf[i - 1] == 0) ? i - 1 : i;
-			if (nalStart)
-				nals.push_back({*nalStart, prefix});
-			nalStart = i + 3;
-			i += 3;
-		} else {
-			++i;
-		}
-	}
-	if (!nalStart) {
-		// No start code yet: consume everything except a trailing partial
-		// start code, which may complete on the next read.
-		size_t zeros = 0;
-		while (zeros < buf.size() && zeros < 3 && buf[buf.size() - 1 - zeros] == 0)
-			++zeros;
-		return buf.size() - zeros;
-	}
-	return *nalStart >= 4 ? *nalStart - 4 : 0;
 }
 
 // ---- RTP packetization ------------------------------------------------------
@@ -245,7 +209,7 @@ struct Peer {
 			}
 			std::cout << "streaming " << mediaPath << "\n";
 			vector<uint8_t> buf;
-			vector<Nal> nals;
+			vector<annex_b::Nal> nals;
 			vector<uint8_t> frame; // annex-B access unit under construction
 			bool frameHasVcl = false;
 			std::array<uint8_t, 65536> chunk;
@@ -255,8 +219,8 @@ struct Peer {
 					break; // ffmpeg died or pipe closed
 				buf.insert(buf.end(), chunk.begin(), chunk.begin() + n);
 				nals.clear();
-				size_t consumed = extractNals(buf, nals);
-				for (const Nal &nal : nals) {
+				size_t consumed = annex_b::extractNals(buf, nals);
+				for (const annex_b::Nal &nal : nals) {
 					uint8_t type = buf[nal.begin] & 0x1F;
 					// An access unit is complete once its VCL NAL is seen:
 					// anything after it (next slice, or SPS/PPS of the next
