@@ -32,12 +32,19 @@ stats every 2 s.
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/sender /path/to/video.mp4 8080
-
-# serve the receiver page (any static file server works)
-python3 -m http.server 8000 --directory www
+./build/sender /path/to/video.mp4        # ws port 8080, http port 8000
 # open http://localhost:8000/receiver.html in a browser
 ```
+
+The sender itself serves the receiver page on its HTTP port (default 8000,
+override as the third argument). Do not point the browser at the WebSocket
+port for the page: that endpoint only speaks WebSocket, so a plain HTTP GET
+there gets libdatachannel's bare `426 Upgrade Required` response. Any other
+static file server also still works, e.g.
+`python3 -m http.server 8000 --directory www`.
+
+If the sender runs on a non-default WebSocket port, pass it to the page as a
+query parameter: `http://localhost:8000/receiver.html?ws=9080`.
 
 Requirements: cmake, a C++17 compiler, ffmpeg (runtime), OpenSSL.
 

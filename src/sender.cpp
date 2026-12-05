@@ -14,7 +14,9 @@
 #include <rtc/rtc.hpp>
 
 #include <sys/types.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
+#include <netinet/in.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -26,10 +28,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iostream>
 #include <optional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -460,19 +464,114 @@ void onWsMessage(shared_ptr<rtc::WebSocket> ws, rtc::message_variant data) {
 	}
 }
 
+// ---- HTTP server for the receiver page --------------------------------------
+//
+// libdatachannel's WebSocketServer only speaks WebSocket: a plain HTTP GET to
+// the signaling port gets a bare "426 Upgrade Required" (it has no hook to
+// serve files). So the sender runs its own tiny HTTP server on a companion
+// port to serve the client page; pointing a browser at the WS port for the
+// page will always yield that 426.
+
+string g_page; // contents of receiver.html, read once at startup
+
+bool sendAll(int fd, const char *data, size_t size) {
+	size_t off = 0;
+	while (off < size) {
+		ssize_t n = send(fd, data + off, size - off, MSG_NOSIGNAL);
+		if (n <= 0)
+			return false;
+		off += size_t(n);
+	}
+	return true;
+}
+
+// Serves GET / and /receiver.html from memory; everything else 404s. One
+// request per connection, then close.
+void httpWorker(int listenFd) {
+	while (true) {
+		int fd = accept(listenFd, nullptr, nullptr);
+		if (fd < 0)
+			return;
+		std::thread([fd] {
+			std::array<char, 4096> req;
+			ssize_t n = recv(fd, req.data(), req.size(), 0);
+			if (n > 0) {
+				string method, path;
+				std::istringstream requestLine(string(req.data(), size_t(n)));
+				requestLine >> method >> path;
+				path = path.substr(0, path.find('?'));
+				string status, body;
+				if (method == "GET" && (path == "/" || path == "/receiver.html") && !g_page.empty()) {
+					status = "200 OK";
+					body = g_page;
+				} else {
+					status = "404 Not Found";
+					body = "not found";
+				}
+				string head = "HTTP/1.1 " + status +
+				              "\r\nContent-Type: text/html\r\nContent-Length: " +
+				              std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
+				sendAll(fd, head.data(), head.size());
+				sendAll(fd, body.data(), body.size());
+			}
+			shutdown(fd, SHUT_RDWR);
+			close(fd);
+		}).detach();
+	}
+}
+
+int startHttpServer(uint16_t httpPort) {
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0)
+		return -1;
+	int one = 1;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_ANY);
+	addr.sin_port = htons(httpPort);
+	if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(fd, 8) != 0) {
+		close(fd);
+		return -1;
+	}
+	std::thread(httpWorker, fd).detach();
+	return fd;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
 	if (argc < 2) {
-		std::cerr << "usage: " << argv[0] << " <video-file> [ws-port]\n";
+		std::cerr << "usage: " << argv[0] << " <video-file> [ws-port] [http-port]\n";
 		return 1;
 	}
 	g_mediaPath = string(argv[1]);
 	uint16_t port = argc > 2 ? uint16_t(std::atoi(argv[2])) : 8080;
+	uint16_t httpPort = argc > 3 ? uint16_t(std::atoi(argv[3])) : 8000;
 
 	srand(uint32_t(time(nullptr)) ^ getpid());
 	std::cout << std::unitbuf; // logging goes to a pipe, keep it unbuffered
 	rtc::InitLogger(rtc::LogLevel::Warning);
+
+	// Serve the client page: loading it from the WebSocket port itself only
+	// yields libdatachannel's "426 Upgrade Required" error page.
+	{
+		std::ifstream pageFile("www/receiver.html");
+		if (pageFile) {
+			std::ostringstream ss;
+			ss << pageFile.rdbuf();
+			g_page = ss.str();
+		} else {
+			std::cerr << "warning: www/receiver.html not found; the client page "
+			             "will not be served\n";
+		}
+	}
+	if (startHttpServer(httpPort) < 0) {
+		std::cerr << "failed to bind http port " << httpPort << "\n";
+		return 1;
+	}
+	std::cout << "serving receiver page on http port " << httpPort
+	          << " (open http://localhost:" << httpPort << "/receiver.html)\n";
 
 	rtc::WebSocketServer::Configuration wsCfg;
 	wsCfg.port = port;

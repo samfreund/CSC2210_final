@@ -10,7 +10,8 @@
 <div id="status">disconnected</div>
 <div id="log"></div>
 <script>
-const wsAddr = `ws://${location.hostname || "localhost"}:8080`;
+const wsPort = new URLSearchParams(location.search).get("ws") || "8080";
+const wsAddr = `ws://${location.hostname || "localhost"}:${wsPort}`;
 const video = document.getElementById("video");
 const statusEl = document.getElementById("status");
 const logEl = document.getElementById("log");
